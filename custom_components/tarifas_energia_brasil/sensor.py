@@ -1,5 +1,6 @@
 """Define as entidades de sensor para a integração Tarifas de Energia Brasil."""
 import logging
+from datetime import datetime
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -30,6 +31,7 @@ async def async_setup_entry(
         TarifaVigenteSensor(coordinator, entry),
         TarifaComImpostosEstimadosSensor(coordinator, entry),
         BandeiraVigenteSensor(coordinator, entry),
+        UltimaAtualizacaoSensor(coordinator, entry),
     ]
 
     async_add_entities(entities)
@@ -179,3 +181,23 @@ class BandeiraVigenteSensor(TarifasEnergiaBaseSensor):
             return self.coordinator.data.get("bandeira_vigente")
         return None
 
+
+
+class UltimaAtualizacaoSensor(TarifasEnergiaBaseSensor):
+    """Sensor que exibe a data da última atualização bem-sucedida."""
+
+    _attr_name = "Última Atualização"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, coordinator: TarifasEnergiaCoordinator, entry: ConfigEntry):
+        """Inicializa o sensor da última atualização."""
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self.entry.entry_id}_ultima_atualizacao"
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Retorna o momento da última atualização bem-sucedida."""
+        if self.coordinator.data:
+            return self.coordinator.data.get("ultima_atualizacao")
+        return None

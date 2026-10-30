@@ -4,6 +4,7 @@ from datetime import timedelta, date
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .api import TarifasEnergiaAPI
 from .const import DOMAIN, ICMS_POR_ESTADO, DEFAULT_PIS_COFINS
@@ -94,6 +95,7 @@ class TarifasEnergiaCoordinator(DataUpdateCoordinator):
                 "tarifas_com_impostos": tarifas_com_impostos,
                 "bandeira_vigente": bandeira_vigente,
                 "impostos": impostos_info,
+                "ultima_atualizacao": dt_util.utcnow(),
             }
 
         except UpdateFailed:
