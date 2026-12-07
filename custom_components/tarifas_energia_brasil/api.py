@@ -11,8 +11,10 @@ from .database import DatabaseManager
 
 _LOGGER = logging.getLogger(__name__)
 
-# URL base da API da ANEEL para consultas SQL
-URL_SQL_API = "https://dadosabertos.aneel.gov.br/api/3/action/datastore_search_sql"
+# URL da API CKAN da ANEEL para consultas aos datasets.
+# A ação datastore_search_sql foi desativada pela ANEEL, por isso as consultas
+# usam datastore_search com filtros exatos e ordenação.
+URL_DATASTORE_API = "https://dadosabertos.aneel.gov.br/api/3/action/datastore_search"
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_BANDEIRA_DATA_AGE_DAYS = 62
 BANDEIRA_NAO_ENCONTRADA = "Bandeira não encontrada"
@@ -188,7 +190,7 @@ class TarifasEnergiaAPI:
             )
         except aiohttp.ClientError as err:
             _LOGGER.warning("Erro ao baixar CSV de bandeiras: %s", err)
-            return await self._async_get_latest_bandeira_from_sql(competencia)
+            return await self._async_get_latest_bandeira_from_api(competencia)
 
         reader = csv.DictReader(io.StringIO(csv_text), delimiter=";")
         best_row: dict | None = None
@@ -209,54 +211,56 @@ class TarifasEnergiaAPI:
                 "CSV de bandeiras não possui registros válidos até a competência %s.",
                 competencia,
             )
-            return await self._async_get_latest_bandeira_from_sql(competencia)
+            return await self._async_get_latest_bandeira_from_api(competencia)
 
         return best_row
 
-    async def _async_get_latest_bandeira_from_sql(
+    async def _async_get_latest_bandeira_from_api(
         self,
         competencia: date,
     ) -> dict | None:
-        """Busca a linha mais recente de bandeira pela API SQL da ANEEL."""
-        sql_query = (
-            f'SELECT "DatCompetencia", "NomBandeiraAcionada", "VlrAdicionalBandeira" '
-            f'FROM "{RESOURCE_ID_BANDEIRAS}" '
-            f'WHERE "DatCompetencia" <= \'{competencia.isoformat()}\' '
-            f'ORDER BY "DatCompetencia" DESC '
-            f'LIMIT 1'
-        )
-
-        params = {"sql": sql_query}
+        """Busca a linha mais recente de bandeira pela API datastore da ANEEL."""
+        params = {
+            "resource_id": RESOURCE_ID_BANDEIRAS,
+            "fields": "DatCompetencia,NomBandeiraAcionada,VlrAdicionalBandeira",
+            "sort": "DatCompetencia desc",
+            "limit": 12,
+        }
 
         try:
             data = await self._async_get_json_with_retry(
-                URL_SQL_API,
+                URL_DATASTORE_API,
                 params,
-                "Consulta SQL de bandeiras",
+                "Consulta de bandeiras na API da ANEEL",
             )
         except aiohttp.ClientError as err:
-            _LOGGER.warning("Erro ao consultar bandeiras via API SQL: %s", err)
+            _LOGGER.warning("Erro ao consultar bandeiras na API da ANEEL: %s", err)
             return None
 
         if not data.get("success"):
             _LOGGER.error(
-                "A API SQL de bandeiras retornou erro: %s",
+                "A API de bandeiras da ANEEL retornou erro: %s",
                 data.get("error"),
             )
             return None
 
+        # O filtro "<= competência" é feito aqui porque datastore_search só
+        # aceita filtros de igualdade.
         records = data.get("result", {}).get("records", [])
-        if not records:
-            _LOGGER.error(
-                "API SQL de bandeiras sem registros válidos até a competência %s.",
-                competencia,
-            )
-            return None
+        for record in records:
+            record_date = self._parse_iso_date(record.get("DatCompetencia"))
+            if record_date is not None and record_date <= competencia:
+                _LOGGER.warning(
+                    "Usando fallback da API da ANEEL para bandeiras "
+                    "(download CSV indisponível)."
+                )
+                return record
 
-        _LOGGER.warning(
-            "Usando fallback da API SQL para bandeiras (download CSV indisponível)."
+        _LOGGER.error(
+            "API de bandeiras da ANEEL sem registros válidos até a competência %s.",
+            competencia,
         )
-        return records[0]
+        return None
 
     async def _async_get_cached_tarifas(
         self, concessionaria_nome: str
@@ -340,7 +344,7 @@ class TarifasEnergiaAPI:
         record = await self._async_get_latest_bandeira_from_csv(competencia)
         if record is None:
             _LOGGER.error(
-                "Não foi possível obter bandeira vigente na ANEEL (CSV e fallback SQL indisponíveis)."
+                "Não foi possível obter bandeira vigente na ANEEL (CSV e fallback da API indisponíveis)."
             )
             return None
 
@@ -376,15 +380,19 @@ class TarifasEnergiaAPI:
 
     async def async_fetch_concessionarias(self) -> bool:
         """
-        Busca a lista de concessionárias via API SQL da ANEEL e atualiza o banco de dados.
+        Busca a lista de concessionárias via API da ANEEL e atualiza o banco de dados.
         Retorna True se bem-sucedido.
         """
-        _LOGGER.info("Iniciando a busca da lista de concessionárias via API SQL da ANEEL.")
-        sql_query = f'SELECT "SigAgente" from "{RESOURCE_ID_TARIFAS}" group by "SigAgente"'
-        params = {"sql": sql_query}
+        _LOGGER.info("Iniciando a busca da lista de concessionárias via API da ANEEL.")
+        params = {
+            "resource_id": RESOURCE_ID_TARIFAS,
+            "fields": "SigAgente",
+            "distinct": "true",
+            "limit": 1000,
+        }
 
         try:
-            async with self._session.get(URL_SQL_API, params=params) as response:
+            async with self._session.get(URL_DATASTORE_API, params=params) as response:
                 response.raise_for_status()
                 data = await response.json()
 
@@ -418,11 +426,11 @@ class TarifasEnergiaAPI:
 
     async def async_fetch_and_update_data(self, concessionaria_nome: str):
         """
-        Busca a tarifa base usando uma query SQL e os valores das bandeiras, 
+        Busca a tarifa base na API da ANEEL e os valores das bandeiras, 
         calcula as tarifas finais e atualiza o banco de dados.
         """
         hoje = date.today()
-        _LOGGER.info(f"Iniciando atualização de tarifas para '{concessionaria_nome}' via SQL em {hoje}.")
+        _LOGGER.info(f"Iniciando atualização de tarifas para '{concessionaria_nome}' em {hoje}.")
 
         valores_bandeiras = await self._async_get_valores_bandeiras(hoje)
         if valores_bandeiras is None:
@@ -431,35 +439,29 @@ class TarifasEnergiaAPI:
 
         tarifa_base = None
         
-        # Monta a query SQL com os filtros especificados e busca a data mais recente
-        sql_query = (
-            f'WITH ultima_data AS ('
-            f'  SELECT MAX("DatFimVigencia") as data_max '
-            f'  FROM "{RESOURCE_ID_TARIFAS}" '
-            f'  WHERE "SigAgente" = \'{concessionaria_nome}\' '
-            f'  AND "DscBaseTarifaria" = \'Tarifa de Aplicação\' '
-            f'  AND "DscSubGrupo" = \'B1\' '
-            f'  AND "DscClasse" = \'Residencial\' '
-            f') '
-            f'SELECT "VlrTUSD", "VlrTE" '
-            f'FROM "{RESOURCE_ID_TARIFAS}" '
-            f'WHERE "SigAgente" = \'{concessionaria_nome}\' '
-            f'AND "DscBaseTarifaria" = \'Tarifa de Aplicação\' '
-            f'AND "DscSubGrupo" = \'B1\' '
-            f'AND "DscClasse" = \'Residencial\' '
-            f'AND "DscModalidadeTarifaria" = \'Convencional\' '
-            f'AND "DscSubClasse" = \'Residencial\' '
-            f'AND "DscDetalhe" = \'Não se aplica\' '
-            f'AND "DatFimVigencia" = (SELECT data_max FROM ultima_data) '
-            f'LIMIT 1'
-        )        
-        
-        params = {"sql": sql_query}
-        
+        # Filtros exatos da tarifa residencial B1 convencional. A ordenação por
+        # DatFimVigencia traz os registros mais recentes primeiro.
+        filtros = {
+            "SigAgente": concessionaria_nome,
+            "DscBaseTarifaria": "Tarifa de Aplicação",
+            "DscSubGrupo": "B1",
+            "DscClasse": "Residencial",
+            "DscModalidadeTarifaria": "Convencional",
+            "DscSubClasse": "Residencial",
+            "DscDetalhe": "Não se aplica",
+        }
+        params = {
+            "resource_id": RESOURCE_ID_TARIFAS,
+            "filters": json.dumps(filtros, ensure_ascii=False),
+            "fields": "DatInicioVigencia,DatFimVigencia,VlrTUSD,VlrTE",
+            "sort": "DatFimVigencia desc",
+            "limit": 5,
+        }
+
         try:
-            _LOGGER.debug(f"Executando SQL na API da ANEEL: {sql_query}")
+            _LOGGER.debug(f"Consultando tarifa na API da ANEEL: {params}")
             data = await self._async_get_json_with_retry(
-                URL_SQL_API,
+                URL_DATASTORE_API,
                 params,
                 f"Consulta de tarifa base ({concessionaria_nome})",
             )
@@ -473,17 +475,25 @@ class TarifasEnergiaAPI:
             records = data.get("result", {}).get("records", [])
             if not records:
                 _LOGGER.error(
-                    f"Nenhuma tarifa base vigente encontrada para '{concessionaria_nome}' com os filtros aplicados via SQL."
+                    f"Nenhuma tarifa base vigente encontrada para '{concessionaria_nome}' com os filtros aplicados."
                 )
                 return await self._async_get_cached_tarifas(concessionaria_nome)
 
-            record = records[0]
+            # Ignora tarifas já publicadas mas que ainda não entraram em vigor.
+            record = next(
+                (
+                    r for r in records
+                    if (inicio := self._parse_iso_date(r.get("DatInicioVigencia")))
+                    and inicio <= hoje
+                ),
+                records[0],
+            )
 
             vlr_tusd_raw = record.get("VlrTUSD", "0")
             vlr_te_raw = record.get("VlrTE", "0")
 
-            vlr_tusd = float(str(vlr_tusd_raw).replace(",", "."))
-            vlr_te = float(str(vlr_te_raw).replace(",", "."))
+            vlr_tusd = self._parse_decimal_br(vlr_tusd_raw)
+            vlr_te = self._parse_decimal_br(vlr_te_raw)
 
             tarifa_base = vlr_tusd + vlr_te
             _LOGGER.info(
@@ -491,7 +501,7 @@ class TarifasEnergiaAPI:
             )
 
         except aiohttp.ClientError as err:
-            _LOGGER.error(f"Erro ao acessar a API SQL de tarifas: {err}")
+            _LOGGER.error(f"Erro ao acessar a API de tarifas da ANEEL: {err}")
             return await self._async_get_cached_tarifas(concessionaria_nome)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as err:
             _LOGGER.error(f"Erro ao processar o JSON da tarifa: {err}")
